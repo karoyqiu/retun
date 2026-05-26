@@ -1,3 +1,5 @@
+mod control;
+mod proxy;
 mod service;
 
 use clap::{Parser, Subcommand};
