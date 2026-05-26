@@ -1,0 +1,3 @@
+[workspace]
+members = ["retun-core", "retuns", "retunc"]
+resolver = "3"

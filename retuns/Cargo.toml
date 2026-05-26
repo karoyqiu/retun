@@ -1,0 +1,17 @@
+[package]
+name = "retuns"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95.0"
+
+[dependencies]
+retun-core = { path = "../retun-core" }
+tokio = { version = "1", features = ["full"] }
+clap = { version = "4", features = ["derive"] }
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+axum = "0.8"
+prometheus = "0.14"
+serde_json = "1"
+rand = "0.9"
