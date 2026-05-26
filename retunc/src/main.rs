@@ -1,3 +1,5 @@
+mod connector;
+mod control;
 mod service;
 
 use clap::{Parser, Subcommand};
