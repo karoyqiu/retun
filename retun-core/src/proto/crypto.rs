@@ -32,6 +32,15 @@ pub fn derive_session_key(
     *hasher.finalize().as_bytes()
 }
 
+impl std::fmt::Debug for SessionCrypto {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionCrypto")
+            .field("encrypt_counter", &self.encrypt_counter)
+            .field("decrypt_counter", &self.decrypt_counter)
+            .finish()
+    }
+}
+
 pub struct SessionCrypto {
     cipher: Cipher,
     encrypt_counter: u64,
