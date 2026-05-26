@@ -20,6 +20,7 @@ prometheus = "0.14"
 stun-rs = "0.1"
 bytes = "1"
 tokio-util = { version = "0.7", features = ["codec"] }
+tokio_kcp = "0.9"
 futures = "0.3"
 anyhow = "1"
 

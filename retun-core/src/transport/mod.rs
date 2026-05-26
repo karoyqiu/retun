@@ -1,3 +1,4 @@
+pub mod kcp;
 pub mod tcp;
 
 use std::net::SocketAddr;
