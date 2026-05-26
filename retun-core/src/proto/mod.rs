@@ -1,5 +1,7 @@
 pub mod frame;
 pub mod msg;
+pub mod crypto;
 
 pub use frame::{Frame, FrameCodec};
 pub use msg::*;
+pub use crypto::{SessionCrypto, derive_session_key, CryptoError, AES_256_GCM, XCHACHA20_POLY1305};
