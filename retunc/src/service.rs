@@ -1,7 +1,12 @@
-use tokio::sync::mpsc;
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::sync::{mpsc, Mutex};
 
 use retun_core::config::ClientConfig;
+use retun_core::proto::frame::Frame;
 
+use crate::connector;
 use crate::control::ClientControl;
 
 pub async fn run(config: ClientConfig) -> anyhow::Result<()> {
@@ -11,10 +16,100 @@ pub async fn run(config: ClientConfig) -> anyhow::Result<()> {
         config.server_port
     );
 
-    let (work_conn_tx, _work_conn_rx) = mpsc::channel::<retun_core::proto::frame::Frame>(32);
+    // Channel for ReqWorkConn notifications from the control session.
+    let (work_conn_tx, work_conn_rx) = mpsc::channel::<Frame>(32);
 
-    let mut control = ClientControl::new(config);
-    control.run(work_conn_tx).await?;
+    // Shared session_id — populated by the control session after login.
+    let session_id: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+
+    // Spawn control session in the background.
+    let control_config = config.clone();
+    let _session_id_for_control = session_id.clone();
+    let control_handle = tokio::spawn(async move {
+        let mut control = ClientControl::new(control_config);
+        // TODO: propagate session_id from ClientControl to the shared Arc<Mutex<String>>
+        // after login. For now, ClientControl manages session_id internally.
+        let _ = control.run(work_conn_tx).await;
+    });
+
+    // Spawn visitor listeners.
+    for visitor_config in &config.visitors {
+        let vc = visitor_config.clone();
+        let server_addr = config.server_addr.clone();
+        let server_port = config.server_port;
+        let session_id = session_id.clone();
+        tokio::spawn(async move {
+            // Wait for the control session to establish before starting the visitor.
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let sid = session_id.lock().await.clone();
+            if sid.is_empty() {
+                tracing::error!(visitor = %vc.name, "session_id not yet available, cannot start visitor");
+                return;
+            }
+            if let Err(e) =
+                crate::visitor::run_visitor(&vc, &server_addr, server_port, &sid).await
+            {
+                tracing::error!(visitor = %vc.name, "visitor error: {e}");
+            }
+        });
+    }
+
+    // Handle work connection requests from the control session.
+    let proxy_configs = config.proxies.clone();
+    let server_addr = config.server_addr.clone();
+    let server_port = config.server_port;
+    let session_id = session_id.clone();
+    let work_handler = tokio::spawn(async move {
+        handle_work_conn_requests(
+            work_conn_rx,
+            &proxy_configs,
+            &server_addr,
+            server_port,
+            &session_id,
+        )
+        .await
+    });
+
+    // Wait for ctrl-c.
+    tokio::signal::ctrl_c().await?;
+    tracing::info!("shutting down");
+
+    control_handle.abort();
+    work_handler.abort();
 
     Ok(())
+}
+
+async fn handle_work_conn_requests(
+    mut rx: mpsc::Receiver<Frame>,
+    proxy_configs: &[retun_core::config::ProxyConfig],
+    server_addr: &str,
+    server_port: u16,
+    session_id: &Arc<Mutex<String>>,
+) {
+    while let Some(_frame) = rx.recv().await {
+        let sid = session_id.lock().await.clone();
+        if sid.is_empty() {
+            tracing::warn!("received ReqWorkConn but session_id not yet available");
+            continue;
+        }
+
+        let addr = format!("{server_addr}:{server_port}");
+        match connector::connect("tcp", addr.parse().unwrap()).await {
+            Ok(stream) => {
+                let proxies = proxy_configs.to_vec();
+                let sid = sid.clone();
+                tokio::spawn(async move {
+                    if let Err(e) =
+                        crate::proxy::handle_work_conn_for_proxy(stream, &proxies, &sid).await
+                    {
+                        tracing::warn!("work conn error: {e}");
+                    }
+                });
+            }
+            Err(e) => {
+                tracing::warn!("failed to open work connection to server: {e}");
+            }
+        }
+    }
 }

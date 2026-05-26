@@ -1,6 +1,8 @@
 mod connector;
 mod control;
+mod proxy;
 mod service;
+mod visitor;
 
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
