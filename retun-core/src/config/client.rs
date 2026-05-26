@@ -6,6 +6,9 @@ use super::server::AuthConfig;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClientConfig {
+    #[serde(default = "default_name")]
+    pub name: String,
+
     pub server_addr: String,
     pub server_port: u16,
 
@@ -35,6 +38,14 @@ pub struct NatConfig {
 
 fn default_transport() -> String { "tcp".into() }
 fn default_stun_server() -> String { "stun.easyvoip.com:3478".into() }
+fn default_name() -> String {
+    use std::fmt::Write;
+    let mut buf = String::with_capacity(8);
+    for byte in &rand::random::<[u8; 4]>() {
+        write!(buf, "{byte:02x}").unwrap();
+    }
+    buf
+}
 
 impl ClientConfig {
     pub fn validate(&self) -> Result<(), String> {

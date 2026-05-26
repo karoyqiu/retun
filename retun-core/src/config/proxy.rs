@@ -35,6 +35,9 @@ impl ProxyConfig {
         if self.name.is_empty() {
             return Err("proxy name must not be empty".into());
         }
+        if !matches!(self.proxy_type.as_str(), "stcp" | "xtcp") {
+            return Err(format!("proxy '{}' has unsupported type '{}' (supported: stcp, xtcp)", self.name, self.proxy_type));
+        }
         if self.secret_key.is_empty() {
             return Err(format!("proxy '{}' secret_key must not be empty", self.name));
         }
@@ -49,6 +52,9 @@ impl VisitorConfig {
     pub fn validate(&self) -> Result<(), String> {
         if self.name.is_empty() {
             return Err("visitor name must not be empty".into());
+        }
+        if !matches!(self.proxy_type.as_str(), "stcp" | "xtcp") {
+            return Err(format!("visitor '{}' has unsupported type '{}' (supported: stcp, xtcp)", self.name, self.proxy_type));
         }
         if self.secret_key.is_empty() {
             return Err(format!("visitor '{}' secret_key must not be empty", self.name));

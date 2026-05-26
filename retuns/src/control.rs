@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use futures::{SinkExt, StreamExt};
@@ -17,6 +17,14 @@ use crate::proxy::ProxyManager;
 pub struct SharedState {
     pub proxy_manager: Arc<ProxyManager>,
     pub clients: RwLock<HashMap<String, mpsc::Sender<Frame>>>,
+    /// session_id → client_name (populated on login)
+    pub session_to_client: Mutex<HashMap<String, String>>,
+    /// proxy_name → queue of raw TCP streams waiting to be paired for relay
+    pub relay_slots: Mutex<HashMap<String, VecDeque<tokio::net::TcpStream>>>,
+    /// client_name → queue of proxy_names awaiting a proxy-client work conn
+    pub pending_proxy_work: Mutex<HashMap<String, VecDeque<String>>>,
+    /// visitor session_id → proxy_name (set when NewVisitor is accepted)
+    pub visitor_sessions: Mutex<HashMap<String, String>>,
     pub metrics: Arc<Metrics>,
     pub auth: TokenAuth,
 }
@@ -25,15 +33,18 @@ pub struct ControlSession<S: AsyncRead + AsyncWrite + Unpin> {
     framed: Framed<S, FrameCodec>,
     crypto: SessionCrypto,
     client_name: Option<String>,
+    session_id: Option<String>,
     state: Arc<SharedState>,
     work_conn_tx: mpsc::Sender<Frame>,
     work_conn_rx: Mutex<mpsc::Receiver<Frame>>,
+    pending_login: Option<Login>,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> ControlSession<S> {
     pub fn new(
         framed: Framed<S, FrameCodec>,
         crypto: SessionCrypto,
+        login: Login,
         state: Arc<SharedState>,
     ) -> Self {
         let (work_conn_tx, work_conn_rx) = mpsc::channel(32);
@@ -41,9 +52,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> ControlSession<S> {
             framed,
             crypto,
             client_name: None,
+            session_id: None,
             state,
             work_conn_tx,
             work_conn_rx: Mutex::new(work_conn_rx),
+            pending_login: Some(login),
         }
     }
 
@@ -58,6 +71,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> ControlSession<S> {
     }
 
     pub async fn run(&mut self) -> anyhow::Result<()> {
+        // Process the pre-read Login message
+        let login = self.pending_login.take().expect("login must be provided");
+        self.handle_login(login).await?;
+
         let result = self.message_loop().await;
 
         if let Some(ref name) = self.client_name {
@@ -67,6 +84,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> ControlSession<S> {
                 .proxy_manager
                 .unregister_all_for_client(name)
                 .await;
+
+            // Clean up session and visitor mappings
+            if let Some(ref sid) = self.session_id {
+                self.state.session_to_client.lock().await.remove(sid);
+                self.state.visitor_sessions.lock().await.remove(sid);
+            }
         }
 
         result
@@ -103,7 +126,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> ControlSession<S> {
         let msg = Message::decode(frame.msg_type, &decrypted)?;
 
         match msg {
-            Message::Login(login) => self.handle_login(login).await,
             Message::NewProxy(np) => self.handle_new_proxy(np).await,
             Message::CloseProxy(cp) => self.handle_close_proxy(cp).await,
             Message::NewVisitor(nv) => self.handle_new_visitor(nv).await,
@@ -135,15 +157,23 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> ControlSession<S> {
             self.framed
                 .send(Frame::new(MSG_LOGIN_RESP, encrypted))
                 .await?;
-            return Ok(());
+            return Err(anyhow::anyhow!("duplicate client name"));
         }
 
         let session_id = format!("{:016x}", rand::rng().next_u64());
         clients.insert(login.name.clone(), self.work_conn_sender());
-        drop(clients); // Release lock before updating metrics
+        drop(clients); // Release lock before updating other state
 
         self.client_name = Some(login.name);
+        self.session_id = Some(session_id.clone());
         self.state.metrics.clients_connected.inc();
+
+        // Map session_id → client_name for work connection routing
+        self.state
+            .session_to_client
+            .lock()
+            .await
+            .insert(session_id.clone(), self.client_name.clone().unwrap());
 
         let resp = LoginResp {
             session_id,
@@ -176,7 +206,29 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> ControlSession<S> {
     }
 
     async fn handle_new_visitor(&mut self, nv: NewVisitor) -> anyhow::Result<()> {
-        let resp = self.state.proxy_manager.handle_visitor(nv).await;
+        let (resp, proxy_client_name) = self.state.proxy_manager.handle_visitor(&nv).await;
+
+        if resp.error.is_empty() {
+            if let (Some(sid), Some(client_name)) = (&self.session_id, &proxy_client_name)
+            {
+                // Record visitor's session_id → proxy_name for work conn routing
+                self.state
+                    .visitor_sessions
+                    .lock()
+                    .await
+                    .insert(sid.clone(), nv.proxy_name.clone());
+
+                // Record pending work request for the proxy client
+                self.state
+                    .pending_proxy_work
+                    .lock()
+                    .await
+                    .entry(client_name.clone())
+                    .or_default()
+                    .push_back(nv.proxy_name.clone());
+            }
+        }
+
         self.send_message(Message::NewVisitorResp(resp)).await
     }
 

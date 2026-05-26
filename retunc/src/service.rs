@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, Mutex, Notify};
 
 use retun_core::config::ClientConfig;
 use retun_core::proto::frame::Frame;
@@ -21,13 +21,15 @@ pub async fn run(config: ClientConfig) -> anyhow::Result<()> {
 
     // Shared session_id — populated by the control session after login.
     let session_id: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+    let session_ready: Arc<Notify> = Arc::new(Notify::new());
 
     // Spawn control session in the background.
     let control_config = config.clone();
     let session_id_for_control = session_id.clone();
+    let ready_for_control = session_ready.clone();
     let control_handle = tokio::spawn(async move {
         let mut control = ClientControl::new(control_config);
-        let _ = control.run(work_conn_tx, session_id_for_control).await;
+        let _ = control.run(work_conn_tx, session_id_for_control, Some(&ready_for_control)).await;
     });
 
     // Spawn visitor listeners.
@@ -36,9 +38,14 @@ pub async fn run(config: ClientConfig) -> anyhow::Result<()> {
         let server_addr = config.server_addr.clone();
         let server_port = config.server_port;
         let session_id = session_id.clone();
+        let ready = session_ready.clone();
         tokio::spawn(async move {
-            // Wait for the control session to establish before starting the visitor.
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            // Wait for the control session to establish.
+            let notified = tokio::time::timeout(Duration::from_secs(30), ready.notified()).await;
+            if notified.is_err() {
+                tracing::error!(visitor = %vc.name, "timed out waiting for session_id");
+                return;
+            }
             let sid = session_id.lock().await.clone();
             if sid.is_empty() {
                 tracing::error!(visitor = %vc.name, "session_id not yet available, cannot start visitor");

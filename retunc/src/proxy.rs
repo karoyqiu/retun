@@ -2,7 +2,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use retun_core::config::ProxyConfig;
-use retun_core::proto::frame::FRAME_HEADER_SIZE;
+use retun_core::proto::frame::{FRAME_HEADER_SIZE, MAX_FRAME_SIZE};
 use retun_core::proto::msg::*;
 
 /// Read a single frame from a raw TCP stream.
@@ -11,6 +11,9 @@ pub async fn read_frame(stream: &mut TcpStream) -> anyhow::Result<(u16, Vec<u8>)
     let mut header = [0u8; FRAME_HEADER_SIZE];
     stream.read_exact(&mut header).await?;
     let len = u32::from_be_bytes(header[0..4].try_into()?) as usize;
+    if len > MAX_FRAME_SIZE {
+        anyhow::bail!("frame too large: {len} bytes (max {MAX_FRAME_SIZE})");
+    }
     let msg_type = u16::from_be_bytes(header[4..6].try_into()?);
     let _flags = u16::from_be_bytes(header[6..8].try_into()?);
     let mut payload = vec![0u8; len];

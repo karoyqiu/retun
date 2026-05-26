@@ -3,6 +3,7 @@ use std::io;
 use tokio_util::codec::{Decoder, Encoder};
 
 pub const FRAME_HEADER_SIZE: usize = 8;
+pub const MAX_FRAME_SIZE: usize = 64 * 1024; // 64 KiB
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Frame {
@@ -43,6 +44,12 @@ impl Decoder for FrameCodec {
         }
         let mut header = &src[..FRAME_HEADER_SIZE];
         let len = header.get_u32() as usize;
+        if len > MAX_FRAME_SIZE {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("frame too large: {len} bytes (max {MAX_FRAME_SIZE})"),
+            ));
+        }
         let msg_type = header.get_u16();
         let flags = header.get_u16();
 
