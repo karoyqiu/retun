@@ -120,34 +120,33 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> ControlSession<S> {
     }
 
     async fn handle_login(&mut self, login: Login) -> anyhow::Result<()> {
-        // Check client name uniqueness
-        let is_duplicate = {
-            let clients = self.state.clients.read().await;
-            clients.contains_key(&login.name)
-        };
+        tracing::info!(client = %login.name, "client logged in");
 
-        if is_duplicate {
+        // Atomic check + insert: acquire write lock once to avoid TOCTOU race.
+        let mut clients = self.state.clients.write().await;
+        if clients.contains_key(&login.name) {
             tracing::warn!(client = %login.name, "duplicate client name, rejecting");
             let resp = LoginResp {
                 session_id: String::new(),
-                error: "duplicate client name".into(),
+                error: "client name already connected".into(),
             };
-            self.send_message(Message::LoginResp(resp)).await?;
+            let payload = Message::LoginResp(resp).encode();
+            let encrypted = self.crypto.encrypt(&payload)?;
+            self.framed
+                .send(Frame::new(MSG_LOGIN_RESP, encrypted))
+                .await?;
             return Ok(());
         }
 
-        tracing::info!(client = %login.name, "client logged in");
+        let session_id = format!("{:016x}", rand::rng().next_u64());
+        clients.insert(login.name.clone(), self.work_conn_sender());
+        drop(clients); // Release lock before updating metrics
 
-        self.client_name = Some(login.name.clone());
+        self.client_name = Some(login.name);
         self.state.metrics.clients_connected.inc();
-        self.state
-            .clients
-            .write()
-            .await
-            .insert(login.name, self.work_conn_sender());
 
         let resp = LoginResp {
-            session_id: format!("{:016x}", rand::rng().next_u64()),
+            session_id,
             error: String::new(),
         };
         self.send_message(Message::LoginResp(resp)).await

@@ -1,0 +1,46 @@
+server_addr = "x.x.x.x"
+server_port = 7000
+transport = "tcp"
+
+[auth]
+token = "your-token"
+
+[nat]
+stun_server = "stun.easyvoip.com:3478"
+
+[log]
+level = "info"
+file = ""
+
+[[proxy]]
+name = "ssh"
+type = "stcp"
+secret_key = "abc123"
+local_ip = "127.0.0.1"
+local_port = 22
+use_encryption = false
+use_compression = false
+
+[[visitor]]
+name = "ssh"
+type = "stcp"
+secret_key = "abc123"
+bind_addr = "127.0.0.1"
+bind_port = 6000
+server_name = "peer-name"
+
+[[proxy]]
+name = "p2p-ssh"
+type = "xtcp"
+secret_key = "def456"
+local_ip = "127.0.0.1"
+local_port = 22
+
+[[visitor]]
+name = "p2p-ssh"
+type = "xtcp"
+secret_key = "def456"
+bind_addr = "127.0.0.1"
+bind_port = 6001
+server_name = "peer-name"
+fallback_to = "ssh"

@@ -40,34 +40,46 @@ pub async fn run(config: retun_core::config::ServerConfig) -> anyhow::Result<()>
         axum::serve(listener, app).await.unwrap();
     });
 
-    // Accept loop
+    // Accept loop with graceful shutdown
     let transport = TcpTransport;
     let bind_addr: SocketAddr = format!("{}:{}", config.bind_addr, config.bind_port).parse()?;
     let mut listener = transport.bind(bind_addr).await?;
     tracing::info!("listening on {}", listener.local_addr()?);
 
-    loop {
-        let (stream, addr) = listener.accept().await?;
-        let state = state.clone();
+    let accept_result: anyhow::Result<()> = tokio::select! {
+        result = async {
+            loop {
+                let (stream, addr) = listener.accept().await.map_err(anyhow::Error::from)?;
+                let state = state.clone();
 
-        tokio::spawn(async move {
-            tracing::info!(peer = %addr, "new connection");
-            let mut framed = Framed::new(stream, FrameCodec);
+                tokio::spawn(async move {
+                    tracing::info!(peer = %addr, "new connection");
+                    let mut framed = Framed::new(stream, FrameCodec);
 
-            let (handshake_result, _client_hello) =
-                match server_handshake(&mut framed, &state.auth.token, AES_256_GCM).await {
-                    Ok(r) => r,
-                    Err(e) => {
-                        tracing::warn!(peer = %addr, "handshake failed: {}", e);
-                        return;
+                    let (handshake_result, _client_hello) =
+                        match server_handshake(&mut framed, &state.auth.token, AES_256_GCM).await {
+                            Ok(r) => r,
+                            Err(e) => {
+                                tracing::warn!(peer = %addr, "handshake failed: {}", e);
+                                return;
+                            }
+                        };
+
+                    let mut session = ControlSession::new(framed, handshake_result.crypto, state);
+
+                    if let Err(e) = session.run().await {
+                        tracing::warn!("control session error: {}", e);
                     }
-                };
-
-            let mut session = ControlSession::new(framed, handshake_result.crypto, state);
-
-            if let Err(e) = session.run().await {
-                tracing::warn!("control session error: {}", e);
+                });
             }
-        });
-    }
+        } => result,
+        _ = tokio::signal::ctrl_c() => {
+            tracing::info!("shutdown signal received, stopping server");
+            Ok(())
+        }
+    };
+
+    // Clean up: all state (clients map, proxy registrations) is dropped,
+    // which closes connections. In-flight tasks finish naturally.
+    accept_result
 }

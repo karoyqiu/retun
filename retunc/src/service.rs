@@ -24,12 +24,10 @@ pub async fn run(config: ClientConfig) -> anyhow::Result<()> {
 
     // Spawn control session in the background.
     let control_config = config.clone();
-    let _session_id_for_control = session_id.clone();
+    let session_id_for_control = session_id.clone();
     let control_handle = tokio::spawn(async move {
         let mut control = ClientControl::new(control_config);
-        // TODO: propagate session_id from ClientControl to the shared Arc<Mutex<String>>
-        // after login. For now, ClientControl manages session_id internally.
-        let _ = control.run(work_conn_tx).await;
+        let _ = control.run(work_conn_tx, session_id_for_control).await;
     });
 
     // Spawn visitor listeners.
@@ -75,11 +73,24 @@ pub async fn run(config: ClientConfig) -> anyhow::Result<()> {
 
     // Wait for ctrl-c.
     tokio::signal::ctrl_c().await?;
-    tracing::info!("shutting down");
+    tracing::info!("shutdown signal received, stopping client");
 
+    // Abort control session (which closes the server connection).
     control_handle.abort();
-    work_handler.abort();
 
+    // Give in-flight work connections a deadline to finish.
+    let deadline = tokio::time::timeout(Duration::from_secs(10), async {
+        work_handler.abort();
+        // Wait briefly for any spawned proxy tasks to drain.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    })
+    .await;
+
+    if deadline.is_err() {
+        tracing::warn!("shutdown deadline exceeded, forcing exit");
+    }
+
+    tracing::info!("client stopped");
     Ok(())
 }
 

@@ -1,0 +1,20 @@
+bind_addr = "0.0.0.0"
+bind_port = 7000
+
+[kcp]
+enabled = true
+bind_port = 7001
+
+[auth]
+token = "your-token"
+
+[web]
+addr = "127.0.0.1"
+port = 7500
+user = "admin"
+password = "admin"
+
+[log]
+level = "info"
+file = ""
+max_days = 3

@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures::{SinkExt, StreamExt};
@@ -7,7 +8,7 @@ use retun_core::proto::frame::{Frame, FrameCodec};
 use retun_core::proto::handshake::client_handshake;
 use retun_core::proto::msg::*;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Mutex};
 use tokio_util::codec::Framed;
 
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
@@ -26,13 +27,17 @@ impl ClientControl {
         }
     }
 
-    pub async fn run(&mut self, work_conn_tx: mpsc::Sender<Frame>) -> anyhow::Result<()> {
+    pub async fn run(
+        &mut self,
+        work_conn_tx: mpsc::Sender<Frame>,
+        shared_session_id: Arc<Mutex<String>>,
+    ) -> anyhow::Result<()> {
         let mut backoff = Duration::from_secs(1);
         let max_backoff = Duration::from_secs(60);
 
         loop {
             let prev_session = self.session_id.clone();
-            let result = self.connect_and_run(&work_conn_tx).await;
+            let result = self.connect_and_run(&work_conn_tx, &shared_session_id).await;
 
             // Reset backoff if we had a working session (session_id changed = we logged in)
             if !self.session_id.is_empty() && self.session_id != prev_session {
@@ -48,6 +53,13 @@ impl ClientControl {
                 }
             }
 
+            // Clear shared session_id on disconnect so visitors/workers stop using stale ID
+            {
+                let mut sid = shared_session_id.lock().await;
+                sid.clear();
+            }
+            self.session_id.clear();
+
             tokio::time::sleep(backoff).await;
             backoff = (backoff * 2).min(max_backoff);
         }
@@ -56,6 +68,7 @@ impl ClientControl {
     async fn connect_and_run(
         &mut self,
         work_conn_tx: &mpsc::Sender<Frame>,
+        shared_session_id: &Arc<Mutex<String>>,
     ) -> anyhow::Result<()> {
         let addr = format!("{}:{}", self.config.server_addr, self.config.server_port)
             .parse()?;
@@ -104,6 +117,8 @@ impl ClientControl {
                                     if resp.error.is_empty() {
                                         self.session_id = resp.session_id;
                                         tracing::info!("logged in, session_id={}", self.session_id);
+                                        // Propagate to shared Arc so visitors/workers can use it
+                                        *shared_session_id.lock().await = self.session_id.clone();
                                     } else {
                                         anyhow::bail!("login rejected: {}", resp.error);
                                     }
