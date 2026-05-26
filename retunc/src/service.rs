@@ -46,9 +46,12 @@ pub async fn run(config: ClientConfig) -> anyhow::Result<()> {
                 tracing::error!(visitor = %vc.name, "session_id not yet available, cannot start visitor");
                 return;
             }
-            if let Err(e) =
+            let result = if vc.proxy_type == "xtcp" {
+                crate::visitor::run_xtcp_visitor(&vc, &server_addr, server_port, &sid).await
+            } else {
                 crate::visitor::run_visitor(&vc, &server_addr, server_port, &sid).await
-            {
+            };
+            if let Err(e) = result {
                 tracing::error!(visitor = %vc.name, "visitor error: {e}");
             }
         });

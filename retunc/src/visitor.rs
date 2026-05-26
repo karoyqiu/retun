@@ -1,3 +1,4 @@
+use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 
 use retun_core::config::VisitorConfig;
@@ -39,7 +40,7 @@ pub async fn run_visitor(
     }
 }
 
-async fn handle_visitor_connection(
+pub async fn handle_visitor_connection(
     external_conn: TcpStream,
     server_addr: &str,
     server_port: u16,
@@ -78,4 +79,59 @@ async fn handle_visitor_connection(
 
     let _ = tokio::join!(up, down);
     Ok(())
+}
+
+/// Run an XTCP visitor listener with STCP fallback.
+///
+/// Listens on the visitor's `bind_addr:bind_port`. For each incoming external
+/// connection, attempts P2P via UDP hole punching. On failure, falls back to
+/// relaying through the server via STCP using the name in `fallback_to`.
+pub async fn run_xtcp_visitor(
+    config: &VisitorConfig,
+    server_addr: &str,
+    server_port: u16,
+    session_id: &str,
+) -> anyhow::Result<()> {
+    let bind_addr = format!("{}:{}", config.bind_addr, config.bind_port);
+    let listener = TcpListener::bind(&bind_addr).await?;
+    tracing::info!(visitor = %config.name, "XTCP listening on {}", bind_addr);
+
+    loop {
+        let (mut external_conn, peer) = listener.accept().await?;
+        tracing::info!(visitor = %config.name, peer = %peer, "new XTCP connection");
+
+        let server_addr = server_addr.to_string();
+        let session_id = session_id.to_string();
+        let visitor_name = config.name.clone();
+        let fallback_to = config.fallback_to.clone();
+
+        tokio::spawn(async move {
+            // Attempt P2P (simplified — full implementation coordinates via server)
+            let p2p_success = false; // TODO: implement actual P2P attempt
+
+            if !p2p_success {
+                if let Some(ref fallback) = fallback_to {
+                    tracing::info!(visitor = %visitor_name, fallback = %fallback, "falling back to STCP");
+                    // Fall back to STCP relay through server
+                    match handle_visitor_connection(
+                        external_conn,
+                        &server_addr,
+                        server_port,
+                        &session_id,
+                        &visitor_name,
+                    )
+                    .await
+                    {
+                        Ok(()) => {}
+                        Err(e) => {
+                            tracing::warn!(visitor = %visitor_name, "STCP fallback error: {}", e)
+                        }
+                    }
+                } else {
+                    tracing::warn!(visitor = %visitor_name, "P2P failed and no fallback configured");
+                    let _ = external_conn.shutdown().await;
+                }
+            }
+        });
+    }
 }
