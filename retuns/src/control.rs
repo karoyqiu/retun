@@ -24,7 +24,7 @@ pub struct SharedState {
 pub struct ControlSession<S: AsyncRead + AsyncWrite + Unpin> {
     framed: Framed<S, FrameCodec>,
     crypto: SessionCrypto,
-    client_name: String,
+    client_name: Option<String>,
     state: Arc<SharedState>,
     work_conn_tx: mpsc::Sender<Frame>,
     work_conn_rx: Mutex<mpsc::Receiver<Frame>>,
@@ -34,14 +34,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> ControlSession<S> {
     pub fn new(
         framed: Framed<S, FrameCodec>,
         crypto: SessionCrypto,
-        client_name: String,
         state: Arc<SharedState>,
     ) -> Self {
         let (work_conn_tx, work_conn_rx) = mpsc::channel(32);
         Self {
             framed,
             crypto,
-            client_name,
+            client_name: None,
             state,
             work_conn_tx,
             work_conn_rx: Mutex::new(work_conn_rx),
@@ -52,22 +51,23 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> ControlSession<S> {
         self.work_conn_tx.clone()
     }
 
-    pub async fn run(&mut self) -> anyhow::Result<()> {
-        self.state.metrics.clients_connected.inc();
-        self.state
-            .clients
-            .write()
-            .await
-            .insert(self.client_name.clone(), self.work_conn_sender());
+    fn client_name_str(&self) -> &str {
+        self.client_name
+            .as_deref()
+            .unwrap_or("<unknown>")
+    }
 
+    pub async fn run(&mut self) -> anyhow::Result<()> {
         let result = self.message_loop().await;
 
-        self.state.clients.write().await.remove(&self.client_name);
-        self.state.metrics.clients_connected.dec();
-        self.state
-            .proxy_manager
-            .unregister_all_for_client(&self.client_name)
-            .await;
+        if let Some(ref name) = self.client_name {
+            self.state.clients.write().await.remove(name);
+            self.state.metrics.clients_connected.dec();
+            self.state
+                .proxy_manager
+                .unregister_all_for_client(name)
+                .await;
+        }
 
         result
     }
@@ -110,7 +110,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> ControlSession<S> {
             Message::Ping(ping) => self.handle_ping(ping).await,
             _ => {
                 tracing::warn!(
-                    client = %self.client_name,
+                    client = %self.client_name_str(),
                     "unexpected message type: {}",
                     frame.msg_type
                 );
@@ -120,7 +120,32 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> ControlSession<S> {
     }
 
     async fn handle_login(&mut self, login: Login) -> anyhow::Result<()> {
+        // Check client name uniqueness
+        let is_duplicate = {
+            let clients = self.state.clients.read().await;
+            clients.contains_key(&login.name)
+        };
+
+        if is_duplicate {
+            tracing::warn!(client = %login.name, "duplicate client name, rejecting");
+            let resp = LoginResp {
+                session_id: String::new(),
+                error: "duplicate client name".into(),
+            };
+            self.send_message(Message::LoginResp(resp)).await?;
+            return Ok(());
+        }
+
         tracing::info!(client = %login.name, "client logged in");
+
+        self.client_name = Some(login.name.clone());
+        self.state.metrics.clients_connected.inc();
+        self.state
+            .clients
+            .write()
+            .await
+            .insert(login.name, self.work_conn_sender());
+
         let resp = LoginResp {
             session_id: format!("{:016x}", rand::rng().next_u64()),
             error: String::new(),
@@ -136,7 +161,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> ControlSession<S> {
                 np.name.clone(),
                 np.proxy_type.clone(),
                 np.secret_key,
-                self.client_name.clone(),
+                self.client_name_str().to_string(),
                 self.work_conn_sender(),
             )
             .await;
@@ -146,7 +171,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> ControlSession<S> {
     async fn handle_close_proxy(&mut self, cp: CloseProxy) -> anyhow::Result<()> {
         self.state
             .proxy_manager
-            .unregister_proxy(&cp.name, &self.client_name)
+            .unregister_proxy(&cp.name, self.client_name_str())
             .await;
         Ok(())
     }

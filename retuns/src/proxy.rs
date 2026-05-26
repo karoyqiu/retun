@@ -80,6 +80,10 @@ impl ProxyManager {
         }
     }
 
+    pub async fn proxy_count(&self) -> usize {
+        self.proxies.read().await.len()
+    }
+
     pub async fn handle_visitor(&self, nv: NewVisitor) -> NewVisitorResp {
         tracing::info!(visitor = %nv.name, proxy = %nv.proxy_name, "new visitor");
 
